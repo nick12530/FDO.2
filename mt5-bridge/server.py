@@ -77,7 +77,82 @@ _historical_research_cache: dict[tuple, tuple[float, dict]] = {}
 _historical_research_cache_lock = threading.Lock()
 _historical_research_cache_ttl = 60.0
 _historical_research_cache_limit = 16
-RISK_CONFIG = json.loads((Path(__file__).resolve().parents[1] / "risk-config.json").read_text(encoding="utf-8"))
+
+
+def validate_risk_config(value: Any) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("Risk configuration must be a JSON object.")
+
+    def require_number(key: str, minimum: float, maximum: float | None = None) -> float:
+        candidate = value.get(key)
+        if (
+            isinstance(candidate, bool)
+            or not isinstance(candidate, (int, float))
+            or not math.isfinite(candidate)
+            or candidate < minimum
+            or (maximum is not None and candidate > maximum)
+        ):
+            raise ValueError(f'Risk configuration field "{key}" is outside its allowed range.')
+        return float(candidate)
+
+    def require_boolean(key: str) -> None:
+        if not isinstance(value.get(key), bool):
+            raise ValueError(f'Risk configuration field "{key}" must be a boolean.')
+
+    per_trade = require_number("riskPercentPerTrade", 0, 100)
+    portfolio = require_number("maxPortfolioRiskPercent", 0, 100)
+    if require_number("maxDailyLossPercent", 0, 100) <= 0:
+        raise ValueError('Risk configuration field "maxDailyLossPercent" must be positive.')
+    if per_trade <= 0 or portfolio <= 0 or per_trade > portfolio:
+        raise ValueError("Per-trade risk must be positive and cannot exceed the portfolio risk limit.")
+
+    for key in ("maxConsecutiveLosses", "maxOpenPositions"):
+        candidate = require_number(key, 1)
+        if not candidate.is_integer():
+            raise ValueError(f'Risk configuration field "{key}" must be an integer.')
+    trades_per_hour = require_number("maxTradesPerHour", 0)
+    if not trades_per_hour.is_integer():
+        raise ValueError('Risk configuration field "maxTradesPerHour" must be an integer.')
+    require_number("maxMicroFloorRiskDollar", 0)
+    require_number("maxMicroFloorRiskPercent", 0, 100)
+    require_number("directionCooldownMinutes", 0)
+    require_number("samePoiCooldownMinutes", 0)
+    require_number("brokerLeverage", 0)
+    if value["brokerLeverage"] <= 0:
+        raise ValueError('Risk configuration field "brokerLeverage" must be positive.')
+    for key in ("adaptiveMicroFloorEnabled", "directionCooldownEnabled", "hourlyLimitEnabled"):
+        require_boolean(key)
+
+    timezone_name = value.get("newsBlackoutTimeZone")
+    if not isinstance(timezone_name, str) or not timezone_name:
+        raise ValueError('Risk configuration field "newsBlackoutTimeZone" must be a valid time zone.')
+    try:
+        ZoneInfo(timezone_name)
+    except Exception as exc:
+        raise ValueError('Risk configuration field "newsBlackoutTimeZone" must be a valid time zone.') from exc
+
+    windows = value.get("newsBlackoutWindows")
+    if not isinstance(windows, list):
+        raise ValueError('Risk configuration field "newsBlackoutWindows" must be a list.')
+    for index, window in enumerate(windows):
+        if not isinstance(window, dict):
+            raise ValueError(f"News blackout window {index} must be an object.")
+        start = window.get("start")
+        end = window.get("end")
+        if (
+            not isinstance(start, str)
+            or not isinstance(end, str)
+            or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start) is None
+            or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", end) is None
+            or start >= end
+        ):
+            raise ValueError(f"News blackout window {index} must have valid start and end times.")
+    return value
+
+
+RISK_CONFIG = validate_risk_config(
+    json.loads((Path(__file__).resolve().parents[1] / "risk-config.json").read_text(encoding="utf-8"))
+)
 STATE_DIRECTORY = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SMCBridge"
 STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
 STATE_DATABASE = Path(
@@ -179,8 +254,9 @@ def configured_news_blackout(now: datetime) -> bool:
         tz = get_safe_timezone(RISK_CONFIG.get("newsBlackoutTimeZone", "America/New_York"))
         local_time = now.astimezone(tz).strftime("%H:%M")
         return any(window["start"] <= local_time < window["end"] for window in RISK_CONFIG.get("newsBlackoutWindows", []))
-    except Exception:
-        return False
+    except Exception as exc:
+        logger.error("Risk blackout configuration could not be evaluated; blocking order: %s", exc)
+        return True
 
 
 def resolve_broker_symbol(

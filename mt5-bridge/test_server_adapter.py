@@ -107,6 +107,19 @@ class TestServerTestDependencies(unittest.TestCase):
 
         self.assertEqual(self.server.require_account()["currency"], "USD")
 
+    def test_risk_configuration_rejects_invalid_limits(self):
+        with self.assertRaisesRegex(ValueError, "portfolio risk limit"):
+            self.server.validate_risk_config(
+                {**self.server.RISK_CONFIG, "riskPercentPerTrade": 2, "maxPortfolioRiskPercent": 1}
+            )
+        with self.assertRaisesRegex(ValueError, "blackout window"):
+            self.server.validate_risk_config(
+                {
+                    **self.server.RISK_CONFIG,
+                    "newsBlackoutWindows": [{"start": "14:30", "end": "13:50"}],
+                }
+            )
+
     def test_server_state_database_is_initialized_in_temporary_directory(self):
         self.assertTrue(self.server.STATE_DATABASE.is_relative_to(self.temp_directory.name))
         with closing(sqlite3.connect(self.server.STATE_DATABASE)) as connection, connection:

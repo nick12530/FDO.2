@@ -5,6 +5,7 @@ import {defineConfig} from 'vite';
 
 import fs from 'fs';
 import os from 'os';
+import { isFreshNewsTimestamp } from './src/engine/newsFreshness.ts';
 
 function resolveBridgeToken(): string {
   const envToken = process.env.SMC_BRIDGE_TOKEN?.trim();
@@ -106,11 +107,15 @@ function registerLocalApiRoutes(middlewares: any) {
           if (!title || title.length <= 5) continue;
           const key = title.toLowerCase();
           if (seen.has(key)) continue;
-          seen.add(key);
 
           const summary = extractTag(rawItem, 'description') || title;
           const link = extractTag(rawItem, 'link');
           const pubDate = extractTag(rawItem, 'pubDate');
+          const publishedAtMs = Date.parse(pubDate);
+          if (!Number.isFinite(publishedAtMs)) continue;
+          const publishedAt = new Date(publishedAtMs).toISOString();
+          if (!isFreshNewsTimestamp(publishedAt, now)) continue;
+          seen.add(key);
           const guid = extractTag(rawItem, 'guid') || title.slice(0, 32);
 
           items.push({
@@ -118,7 +123,7 @@ function registerLocalApiRoutes(middlewares: any) {
             title,
             summary,
             source: feed.source,
-            publishedAt: pubDate ? new Date(pubDate).toISOString() : new Date().toISOString(),
+            publishedAt,
             link: link || undefined,
           });
           if (items.length >= 20) break;

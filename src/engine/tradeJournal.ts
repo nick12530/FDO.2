@@ -1,6 +1,7 @@
-import type { Candle, ClosedTrade, JournalSignalRecord, JournalTradeRecord, Signal, TradeDirection, Zone } from '../types/smc';
+import type { Candle, ClosedTrade, JournalSignalRecord, JournalTradeRecord, Position, Signal, TradeDirection, Zone } from '../types/smc';
 import { advanceSignalValidation } from './signalValidation';
 import type { SignalValidationRecord } from './signalValidation';
+import { BASELINE_STRATEGY_VERSION } from './signalIdentity';
 
 const CLOSED_TRADES_STORAGE_KEY = 'smc.closed-trades.v1';
 const TRADE_RATIONALES_STORAGE_KEY = 'smc.trade-rationales.v1';
@@ -205,36 +206,62 @@ export function persistJournalSignals(signals: JournalSignalRecord[]): void {
 export function recordJournalSignal(
   record: Omit<JournalSignalRecord, 'id' | 'timestamp'> & { id?: string; timestamp?: string }
 ): JournalSignalRecord {
+  const signalId = record.id || `${record.symbol}-${record.direction}-${Date.now()}`;
+  const timestamp = record.timestamp || new Date().toISOString();
+  const existing = readStoredJournalSignals();
+  const existingIndex = existing.findIndex((entry) => entry.id === signalId);
+  const previous = existingIndex >= 0 ? existing[existingIndex] : undefined;
+  const previousEvents = previous?.lifecycleEvents ?? [];
+  const lastEvent = previousEvents[previousEvents.length - 1];
+  const shouldAppendEvent =
+    !lastEvent ||
+    lastEvent.state !== record.status ||
+    lastEvent.rejectionReason !== record.rejectionReason ||
+    lastEvent.ticket !== record.ticket;
+  const lifecycleEvents = shouldAppendEvent
+    ? [
+        ...previousEvents,
+        {
+          timestamp,
+          state: record.status,
+          rejectionReason: record.rejectionReason,
+          ticket: record.ticket,
+        },
+      ]
+    : previousEvents;
   const fullRecord: JournalSignalRecord = {
-    id: record.id || `${record.symbol}-${record.direction}-${Date.now()}`,
-    timestamp: record.timestamp || new Date().toISOString(),
-    symbol: record.symbol,
-    direction: record.direction,
-    strategy: record.strategy,
-    timeframe: record.timeframe,
-    score: record.score,
-    entry: record.entry,
-    sl: record.sl,
-    tp: record.tp,
+    ...(previous ?? {}),
+    ...(!previous ? record : {}),
+    id: signalId,
+    strategyVersion: record.strategyVersion ?? previous?.strategyVersion ?? BASELINE_STRATEGY_VERSION,
+    timestamp: previous?.timestamp ?? timestamp,
+    symbol: previous?.symbol ?? record.symbol,
+    direction: previous?.direction ?? record.direction,
+    strategy: previous?.strategy ?? record.strategy,
+    timeframe: previous?.timeframe ?? record.timeframe,
+    score: previous?.score ?? record.score,
+    entry: previous?.entry ?? record.entry,
+    sl: previous?.sl ?? record.sl,
+    tp: previous?.tp ?? record.tp,
+    sourceCandleOpenTime: previous?.sourceCandleOpenTime ?? record.sourceCandleOpenTime,
+    sourceCandleCloseTime: previous?.sourceCandleCloseTime ?? record.sourceCandleCloseTime,
+    scoringPolicyVersion: previous?.scoringPolicyVersion ?? record.scoringPolicyVersion,
+    setupClass: record.setupClass ?? previous?.setupClass,
+    positionTicket: record.positionTicket ?? previous?.positionTicket,
     status: record.status,
-    rejectionReason: record.rejectionReason,
-    ticket: record.ticket,
-    volume: record.volume,
-    rationale: record.rationale,
+    rejectionReason: record.status === 'REJECTED' ? record.rejectionReason : undefined,
+    ticket: record.ticket ?? previous?.ticket,
+    volume: record.volume ?? previous?.volume,
+    rationale: record.rationale ?? previous?.rationale,
+    lifecycleEvents,
   };
 
-  const existing = readStoredJournalSignals();
-  // Avoid duplicate re-records within 2 seconds for identical signal + reason
-  const isDuplicate = existing.slice(-5).some(
-    (e) =>
-      e.symbol === fullRecord.symbol &&
-      e.direction === fullRecord.direction &&
-      e.status === fullRecord.status &&
-      e.rejectionReason === fullRecord.rejectionReason &&
-      Math.abs(new Date(e.timestamp).getTime() - new Date(fullRecord.timestamp).getTime()) < 2000
-  );
-
-  if (!isDuplicate) {
+  if (shouldAppendEvent) {
+    if (existingIndex >= 0) existing[existingIndex] = fullRecord;
+    else existing.push(fullRecord);
+    persistJournalSignals(existing);
+    notifyJournalChanged();
+  } else if (existingIndex < 0) {
     existing.push(fullRecord);
     persistJournalSignals(existing);
     notifyJournalChanged();
@@ -247,11 +274,27 @@ export function reconcileFilledJournalSignals(positionTickets: number[]): void {
   const signals = readStoredJournalSignals();
   let changed = false;
   const reconciled = signals.map((signal) => {
-    if (signal.status !== 'PENDING' || signal.ticket === undefined || !filledTickets.has(signal.ticket)) {
+    if (
+      signal.status !== 'PENDING' ||
+      ![signal.ticket, signal.positionTicket].some(
+        (ticket) => ticket !== undefined && filledTickets.has(ticket)
+      )
+    ) {
       return signal;
     }
     changed = true;
-    return { ...signal, status: 'EXECUTED' as const };
+    const timestamp = new Date().toISOString();
+    return {
+      ...signal,
+      status: 'EXECUTED' as const,
+      lifecycleEvents: (() => {
+        const events = signal.lifecycleEvents ?? [];
+        const lastEvent = events[events.length - 1];
+        return lastEvent?.state === 'EXECUTED'
+          ? events
+          : [...events, { timestamp, state: 'EXECUTED' as const, ticket: signal.positionTicket ?? signal.ticket }];
+      })(),
+    };
   });
   if (changed) {
     persistJournalSignals(reconciled);
@@ -375,6 +418,72 @@ export function recordTradeTaken(trade: JournalTradeRecord): void {
   notifyJournalChanged();
 }
 
+export function reconcileBrokerOpenPositionsInJournal(positions: Position[]): void {
+  if (!positions.length) return;
+  const existing = readStoredJournalTrades();
+  const signals = readStoredJournalSignals();
+  let changed = false;
+
+  for (const position of positions) {
+    const linkedSignal = signals.find(
+      (signal) => signal.ticket === position.ticket || signal.positionTicket === position.ticket
+    );
+    const index = existing.findIndex((trade) => trade.ticket === position.ticket);
+    if (index >= 0) {
+      if (existing[index].status !== 'RUNNING') continue;
+      const previous = existing[index];
+      const next = {
+        ...previous,
+        volume: position.volume,
+        sl: position.sl,
+        tp: position.tp,
+        signalId: previous.signalId ?? linkedSignal?.id,
+        initialSl: previous.initialSl ?? position.initialSl ?? position.sl,
+        initialVolume: previous.initialVolume ?? position.initialVolume ?? position.volume,
+        executionState: 'BROKER_CONFIRMED' as const,
+        protectionState: position.sl > 0 && position.tp > 0 ? 'PROTECTED' as const : 'UNPROTECTED' as const,
+        strategyRationale: previous.strategyRationale || position.strategyRationale || linkedSignal?.rationale,
+      };
+      if (JSON.stringify(previous) !== JSON.stringify(next)) {
+        existing[index] = next;
+        changed = true;
+      }
+      continue;
+    }
+
+    existing.push({
+      ticket: position.ticket,
+      positionTicket: position.positionTicket,
+      symbol: position.symbol,
+      type: position.type,
+      volume: position.volume,
+      openPrice: position.price_open,
+      closePrice: position.price_open,
+      openTime: position.time,
+      sl: position.sl,
+      tp: position.tp,
+      profit: position.profit,
+      pips: position.pips,
+      reason: 'Manual',
+      comment: position.comment,
+      signalId: linkedSignal?.id,
+      strategyRationale: position.strategyRationale || linkedSignal?.rationale,
+      strategyOrderBlock: position.strategyOrderBlock,
+      status: 'RUNNING',
+      initialSl: position.initialSl ?? position.sl,
+      initialVolume: position.initialVolume ?? position.volume,
+      executionState: 'BROKER_CONFIRMED',
+      protectionState: position.sl > 0 && position.tp > 0 ? 'PROTECTED' : 'UNPROTECTED',
+    });
+    changed = true;
+  }
+
+  if (changed) {
+    persistJournalTrades(existing);
+    notifyJournalChanged();
+  }
+}
+
 export function updateTradeClosedInJournal(
   ticket: number,
   closePrice: number,
@@ -395,6 +504,7 @@ export function updateTradeClosedInJournal(
       closedAt,
       closeTime: closedAt,
       status: 'CLOSED',
+      executionState: 'CLOSED',
     };
     persistJournalTrades(existing);
     notifyJournalChanged();
@@ -448,6 +558,7 @@ export function reconcileRunningJournalTrades(activeTickets: number[]): void {
       existing[i] = {
         ...existing[i],
         status: 'CLOSED',
+        executionState: 'CLOSED',
         reason: existing[i].reason || 'Manual',
         closeTime: existing[i].closeTime || new Date().toISOString(),
       };
@@ -473,6 +584,7 @@ export function reconcileBrokerClosedTradesInJournal(closedTrades: ClosedTrade[]
       ...prev,
       ...trade,
       status: 'CLOSED',
+      executionState: 'CLOSED',
     };
     if (!prev || JSON.stringify(prev) !== JSON.stringify(nextRecord)) {
       byTicket.set(trade.ticket, nextRecord);

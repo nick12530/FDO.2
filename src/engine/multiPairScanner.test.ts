@@ -17,6 +17,7 @@ import { normalizeRawConfluenceScore, SCANNER_RAW_SCORE_MAX } from './scorePolic
 import { generatePairCandles } from './dataFeed';
 import { getGlobalSessionStatus, evaluateNewsRisk, isSessionPreferredForPair } from './sessionTimezones';
 import { tradingEngine } from './tradingEngine';
+import { buildSignalId } from './signalIdentity';
 
 describe('Multi-Pair Market Scanner & Instrument System', () => {
   it('keeps target ladders directional and aligns the fixed target with the displayed distances', () => {
@@ -242,6 +243,16 @@ describe('Multi-Pair Market Scanner & Instrument System', () => {
       expect(['READY', 'WAITING', 'BLOCKED']).toContain(analysis.status);
       expect(analysis.riskRewardRatio).toBeGreaterThanOrEqual(0);
       expect(analysis.scoreBreakdown).toBeDefined();
+      expect(['A_EXECUTE', 'B_WATCH', 'C_BLOCKED', 'D_INVALID']).toContain(analysis.setupClass);
+      if (analysis.status === 'BLOCKED' && analysis.signal) {
+        expect(analysis.setupClass).toBe('C_BLOCKED');
+      }
+      if (analysis.signal) {
+        expect(analysis.signal.signalId).toBe(buildSignalId(sym, analysis.signal));
+        expect(analysis.signal.setupClass).toBe(analysis.setupClass);
+      } else {
+        expect(analysis.setupClass).toBe('D_INVALID');
+      }
       expect(analysis.rawConfluenceScore).toBe(
         Object.values(analysis.scoreBreakdown).reduce((total, score) => total + (score ?? 0), 0)
       );

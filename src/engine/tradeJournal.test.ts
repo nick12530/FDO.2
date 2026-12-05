@@ -5,10 +5,12 @@ import {
   findCorrespondingOrderBlock,
   localDayKey,
   readStoredJournalSignals,
+  readStoredJournalTrades,
+  reconcileBrokerOpenPositionsInJournal,
   reconcileFilledJournalSignals,
   recordJournalSignal,
 } from './tradeJournal';
-import type { ClosedTrade, Signal, Zone } from '../types/smc';
+import type { ClosedTrade, Position, Signal, Zone } from '../types/smc';
 
 const exampleSignal: Signal = {
   direction: 'BUY',
@@ -91,5 +93,79 @@ describe('trade journal helpers', () => {
 
     reconcileFilledJournalSignals([ticket]);
     expect(readStoredJournalSignals().find((signal) => signal.id === pending.id)?.status).toBe('EXECUTED');
+  });
+
+  it('keeps one signal identity and appends only distinct lifecycle transitions', () => {
+    const id = `baseline-v1-journal-test-${Date.now()}`;
+    const record = {
+      id,
+      symbol: 'XAUUSD',
+      direction: 'BUY' as const,
+      strategy: 'SMC POI Retest',
+      timeframe: 'M5',
+      score: 82,
+      entry: 2300,
+      sl: 2295,
+      tp: 2310,
+    };
+
+    recordJournalSignal({ ...record, status: 'REJECTED', rejectionReason: 'spread' });
+    recordJournalSignal({ ...record, status: 'PENDING', ticket: 987654322, volume: 0.01 });
+    recordJournalSignal({ ...record, status: 'PENDING', ticket: 987654322, volume: 0.01 });
+    recordJournalSignal({ ...record, status: 'EXECUTED', ticket: 987654322, volume: 0.01 });
+
+    const matches = readStoredJournalSignals().filter((signal) => signal.id === id);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].status).toBe('EXECUTED');
+    expect(matches[0].lifecycleEvents?.map((event) => event.state)).toEqual([
+      'REJECTED',
+      'PENDING',
+      'EXECUTED',
+    ]);
+  });
+
+  it('journals broker-confirmed open positions once and records missing protection', () => {
+    const ticket = Date.now();
+    const signalId = `baseline-v1-open-position-${ticket}`;
+    const position: Position = {
+      ticket,
+      symbol: 'XAUUSD',
+      time: '2026-06-20T09:00:00.000Z',
+      type: 'BUY',
+      volume: 0.01,
+      price_open: 2300,
+      sl: 0,
+      tp: 2310,
+      profit: 1,
+      pips: 10,
+      magic: 123,
+      comment: 'manual',
+    };
+
+    recordJournalSignal({
+      id: signalId,
+      symbol: 'XAUUSD',
+      direction: 'BUY',
+      strategy: 'SMC POI Retest',
+      timeframe: 'M1',
+      score: 80,
+      entry: 2300,
+      sl: 2295,
+      tp: 2310,
+      status: 'PENDING',
+      ticket: ticket - 1,
+      positionTicket: ticket,
+    });
+    reconcileFilledJournalSignals([ticket]);
+    reconcileBrokerOpenPositionsInJournal([{ ...position, sl: 2295 }]);
+    reconcileBrokerOpenPositionsInJournal([position]);
+
+    const matches = readStoredJournalTrades().filter((trade) => trade.ticket === ticket);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].signalId).toBe(signalId);
+    expect(matches[0].executionState).toBe('BROKER_CONFIRMED');
+    expect(matches[0].initialSl).toBe(2295);
+    expect(matches[0].sl).toBe(0);
+    expect(matches[0].protectionState).toBe('UNPROTECTED');
   });
 });

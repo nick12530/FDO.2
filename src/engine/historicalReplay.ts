@@ -552,6 +552,7 @@ function replayOne(
     const validQuotes = group.filter(isValidQuote);
     const preliminary = validQuotes.map(evaluateTick);
     const bestFavorableR = Math.max(0, ...preliminary.map((item) => item.favorableR));
+    const bestFavorableRSoFar = Math.max(mfe, bestFavorableR);
     const preUpdateStopHit = preliminary.some((item) => item.stopHit);
     const preUpdateTargetHit = preliminary.some((item) => item.targetHit);
     const breakEvenUpdateDue =
@@ -561,7 +562,7 @@ function replayOne(
     const trailEvents = signal.structureTrailEvents ?? [];
     const structureUpdateDue =
       usesManagement &&
-      bestFavorableR >= 1.8 &&
+      bestFavorableRSoFar >= 1.8 &&
       trailEventIndex < trailEvents.length &&
       trailEvents[trailEventIndex].confirmedAt <= timeMs;
     if (
@@ -576,7 +577,7 @@ function replayOne(
         : Math.min(activeStop, beStop);
       beMoved = true;
     }
-    if (usesManagement && bestFavorableR >= 1.8) {
+    if (usesManagement && bestFavorableRSoFar >= 1.8) {
       while (
         trailEventIndex < trailEvents.length &&
         trailEvents[trailEventIndex].confirmedAt <= timeMs

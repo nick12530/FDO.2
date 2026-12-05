@@ -9,6 +9,7 @@
 import { NewsSentimentItem } from '../types/smc';
 import { SupportedSymbol } from './instrumentConfig';
 import { mt5Bridge } from './mt5Bridge';
+import { isFreshNewsTimestamp } from './newsFreshness';
 
 function isTestRuntime(): boolean {
   return (
@@ -38,12 +39,13 @@ class NewsSentimentEngine {
   }
 
   public getNews(): NewsSentimentItem[] {
+    this.newsItems = this.newsItems.filter((item) => isFreshNewsTimestamp(item.publishedAt));
     return [...this.newsItems];
   }
 
   public getStatus(): { count: number; isFetching: boolean; lastFetchTime: number; lastError: string | null } {
     return {
-      count: this.newsItems.length,
+      count: this.getNews().length,
       isFetching: this.isFetching,
       lastFetchTime: this.lastFetchTime,
       lastError: this.lastError,
@@ -90,34 +92,41 @@ class NewsSentimentEngine {
       }
 
       if (rawItems && rawItems.length > 0) {
-        const processedItems: NewsSentimentItem[] = rawItems.map((raw) => {
-          const scored = this.scoreHeadline(raw.title);
-          const affected = this.detectAffectedAssets(raw.title);
-          return {
-            id: raw.id,
-            title: raw.title,
-            source: raw.source || 'Financial News Wire',
-            publishedAt: raw.publishedAt || new Date().toISOString(),
-            sentimentScore: scored.score,
-            urgency: Math.abs(scored.score) >= 0.6 ? 'FLASH' : Math.abs(scored.score) >= 0.3 ? 'BREAKING' : 'ROUTINE',
-            catalystType: scored.catalyst,
-            affectedAssets: affected,
-            summary: raw.summary || raw.title,
-            link: raw.link,
-          };
-        });
+        const processedItems: NewsSentimentItem[] = rawItems
+          .filter((raw) => isFreshNewsTimestamp(raw.publishedAt, now))
+          .map((raw) => {
+            const scored = this.scoreHeadline(raw.title);
+            const affected = this.detectAffectedAssets(raw.title);
+            return {
+              id: raw.id,
+              title: raw.title,
+              source: raw.source || 'Financial News Wire',
+              publishedAt: raw.publishedAt,
+              sentimentScore: scored.score,
+              urgency: Math.abs(scored.score) >= 0.6 ? 'FLASH' : Math.abs(scored.score) >= 0.3 ? 'BREAKING' : 'ROUTINE',
+              catalystType: scored.catalyst,
+              affectedAssets: affected,
+              summary: raw.summary || raw.title,
+              link: raw.link,
+            };
+          });
 
         const existingTitles = new Set(processedItems.map((p) => p.title.toLowerCase().trim()));
         const remainingExisting = this.newsItems.filter(
-          (old) => !existingTitles.has(old.title.toLowerCase().trim())
+          (old) =>
+            isFreshNewsTimestamp(old.publishedAt, now) &&
+            !existingTitles.has(old.title.toLowerCase().trim())
         );
 
         this.newsItems = [...processedItems, ...remainingExisting].slice(0, 30);
-        this.lastError = null;
+        this.lastError = processedItems.length
+          ? null
+          : 'Live RSS news feed returned no headlines from the last 24 hours.';
         this.notify();
-        return true;
+        return processedItems.length > 0;
       }
 
+      this.newsItems = this.newsItems.filter((item) => isFreshNewsTimestamp(item.publishedAt, now));
       this.lastError = 'Live RSS news feed is temporarily unreachable.';
       this.notify();
     } catch (e) {
@@ -218,7 +227,8 @@ class NewsSentimentEngine {
     let keyCatalyst: string | undefined = undefined;
 
     const sym = symbol.toUpperCase();
-    for (const item of this.newsItems) {
+    const recentItems = this.newsItems.filter((item) => isFreshNewsTimestamp(item.publishedAt));
+    for (const item of recentItems) {
       const isRelevant =
         item.affectedAssets.includes(sym) ||
         (sym === 'XAUUSD' && (item.affectedAssets.includes('XAUUSD') || item.affectedAssets.includes('USD') || item.catalystType === 'GEOPOLITICAL')) ||
@@ -253,7 +263,7 @@ class NewsSentimentEngine {
     return {
       sentimentScore: Number(avgScore.toFixed(2)),
       sentimentBias,
-      keyCatalyst: keyCatalyst || this.newsItems[0]?.title,
+      keyCatalyst: keyCatalyst || recentItems[0]?.title,
     };
   }
 
@@ -261,9 +271,10 @@ class NewsSentimentEngine {
     score: number;
     label: 'EXTREME_BEARISH' | 'BEARISH' | 'NEUTRAL' | 'BULLISH' | 'EXTREME_BULLISH';
   } {
-    if (this.newsItems.length === 0) return { score: 0, label: 'NEUTRAL' };
-    const total = this.newsItems.reduce((sum, item) => sum + item.sentimentScore, 0);
-    const avg = total / this.newsItems.length;
+    const recentItems = this.newsItems.filter((item) => isFreshNewsTimestamp(item.publishedAt));
+    if (recentItems.length === 0) return { score: 0, label: 'NEUTRAL' };
+    const total = recentItems.reduce((sum, item) => sum + item.sentimentScore, 0);
+    const avg = total / recentItems.length;
     const scaled = Math.round(avg * 100);
 
     let label: 'EXTREME_BEARISH' | 'BEARISH' | 'NEUTRAL' | 'BULLISH' | 'EXTREME_BULLISH' = 'NEUTRAL';

@@ -89,6 +89,7 @@ export interface TriggerPattern {
 
 export type TradeDirection = 'BUY' | 'SELL';
 export type InstrumentType = 'standard' | 'synthetic';
+export type SignalSetupClass = 'A_EXECUTE' | 'B_WATCH' | 'C_BLOCKED' | 'D_INVALID';
 export type SetupLifecycleStage =
   | 'NO_SWEEP'
   | 'SWEEP'
@@ -107,6 +108,8 @@ export interface HumanSignalExplanation {
 }
 
 export interface Signal {
+  signalId?: string;
+  setupClass?: SignalSetupClass;
   strategy?: 'SMC POI Retest' | 'Trend Pullback' | 'Volatility Breakout';
   direction: TradeDirection;
   timeframe: 'M1' | 'M5' | 'M15';
@@ -229,6 +232,12 @@ export interface ClosedTrade {
 
 export interface JournalSignalRecord {
   id: string;
+  strategyVersion?: string;
+  sourceCandleOpenTime?: number;
+  sourceCandleCloseTime?: number;
+  scoringPolicyVersion?: number;
+  setupClass?: SignalSetupClass;
+  positionTicket?: number;
   timestamp: string; // ISO string
   symbol: string;
   direction: TradeDirection;
@@ -243,10 +252,21 @@ export interface JournalSignalRecord {
   ticket?: number;
   volume?: number;
   rationale?: string;
+  lifecycleEvents?: Array<{
+    timestamp: string;
+    state: 'REJECTED' | 'PENDING' | 'EXECUTED';
+    rejectionReason?: string;
+    ticket?: number;
+  }>;
 }
 
 export interface JournalTradeRecord extends ClosedTrade {
   status: 'RUNNING' | 'CLOSED';
+  signalId?: string;
+  initialSl?: number;
+  initialVolume?: number;
+  executionState?: 'BROKER_CONFIRMED' | 'PAPER' | 'CLOSED';
+  protectionState?: 'PROTECTED' | 'UNPROTECTED' | 'UNKNOWN';
 }
 
 export interface EngineLog {

@@ -24,6 +24,7 @@ import type {
   Zone,
   VolumeMetrics,
   SetupLifecycleStage,
+  SignalSetupClass,
 } from '../types/smc';
 import { calculateATR, detectFVGs, detectOrderBlocks, MarketStructureEngine } from './smcCore';
 import { INSTRUMENTS, SupportedSymbol, getInstrumentConfig } from './instrumentConfig';
@@ -35,6 +36,7 @@ import { evaluateMacroSurpriseConfluence } from './macroSurpriseEngine';
 import { newsSentimentEngine } from './newsSentimentEngine';
 import { intermarketEngine } from './intermarketEngine';
 import { isAdaptiveMicroFloorAllowed } from './riskConfig';
+import { withSignalIdentity } from './signalIdentity';
 import {
   normalizeRawConfluenceScore,
   SCANNER_RAW_SCORE_MAX,
@@ -95,6 +97,7 @@ export interface PairAnalysis {
   rawConfluenceScore: number;
   confluenceScore: number; // 0 to 100
   scoringPolicyVersion: number;
+  setupClass?: SignalSetupClass;
   scoreBreakdown: {
     htfAlignment: number;      // max 20
     structureConfirm: number;  // max 16
@@ -108,6 +111,7 @@ export interface PairAnalysis {
     volumeConfirm?: number;    // max 10
     macroConfirm?: number;     // max 10
   };
+
   candlestickPattern?: CandlestickPatternMatch;
 
   // Execution Readiness & Risk Sizing
@@ -1186,7 +1190,7 @@ export function analyzeInstrument(
     if (scoreSession >= 5) reasons.push(`${sessions.activeSessionName} (+${scoreSession})`);
     if (scoreCandle >= 2) reasons.push(`${candlePattern.name} (${candlePattern.bias}) (+${scoreCandle})`);
 
-    signalObj = {
+    signalObj = withSignalIdentity(symbol, {
       direction: tentativeBias,
       timeframe: signalTimeframe,
       score: confluenceScore,
@@ -1224,7 +1228,7 @@ export function analyzeInstrument(
       strategy: 'SMC POI Retest',
       candlestickPattern: candlePattern,
       volumeMetrics: volMetrics,
-    };
+    });
 
   }
 
@@ -1305,6 +1309,19 @@ export function analyzeInstrument(
     symbolSpec: symbolSpec ?? undefined,
     rank: 4, // assigned below in rankOpportunities
   };
+
+  analysis.setupClass = !analysis.signal
+    ? 'D_INVALID'
+    : analysis.status === 'BLOCKED'
+      ? 'C_BLOCKED'
+      : isPrecisionExecutionReady(
+          analysis,
+          analysis.signal.executionMode || 'MARKET',
+          analysisTime
+        )
+        ? 'A_EXECUTE'
+        : 'B_WATCH';
+  if (analysis.signal) analysis.signal.setupClass = analysis.setupClass;
 
   if (
     context.sendAlerts !== false &&

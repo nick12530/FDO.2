@@ -79,6 +79,7 @@ import {
   readAccountLedgerMeta,
   persistAccountLedgerMeta,
   reconcileBrokerClosedTradesInJournal,
+  reconcileBrokerOpenPositionsInJournal,
 } from './tradeJournal';
 import type { JournalSignalRecord, JournalTradeRecord } from '../types/smc';
 import { INSTRUMENTS, SUPPORTED_SYMBOLS, SupportedSymbol, getInstrumentConfig, getSupportedSymbol } from './instrumentConfig';
@@ -95,6 +96,7 @@ import {
 } from './multiPairScanner';
 import { signalAudioNotifier } from '../utils/audioNotification';
 import { dispatchExecutionNotification, dispatchSniperAlert } from '../utils/webhookNotifier';
+import { BASELINE_STRATEGY_VERSION, buildSignalId, withSignalIdentity } from './signalIdentity';
 
 const MAGIC = 20261001;
 export const MAX_SPREAD_POINTS = 40; // 40 points = 4.0 pips on gold
@@ -249,7 +251,7 @@ function getInitialMt5Account() {
     const savedLogin = localStorage.getItem('smc_mt5_login') || '';
     const savedServer = localStorage.getItem('smc_mt5_server') || '';
     const savedBroker = localStorage.getItem('smc_mt5_broker') || savedServer.split(/[-_]/)[0] || 'MT5 Broker';
-    const savedLev = Number(localStorage.getItem('smc_mt5_leverage')) || RISK_CONFIG.brokerLeverage || 2000;
+    const savedLev = Number(localStorage.getItem('smc_mt5_leverage')) || RISK_CONFIG.brokerLeverage;
     return {
       connected: false,
       login: savedLogin,
@@ -269,7 +271,7 @@ function getInitialMt5Account() {
     balance: 0,
     equity: 0,
     freeMargin: 0,
-    leverage: RISK_CONFIG.brokerLeverage || 2000,
+    leverage: RISK_CONFIG.brokerLeverage,
   };
 }
 
@@ -796,6 +798,7 @@ export class TradingEngine {
     }
 
     syncJournalRunningPositions(this.positions.map((p) => ({ ticket: p.ticket, profit: p.profit, pips: p.pips })));
+    reconcileBrokerOpenPositionsInJournal(this.positions);
     reconcileRunningJournalTrades(this.positions.map((p) => p.ticket));
     reconcileFilledJournalSignals(this.positions.map((p) => p.ticket));
     if (this.killSwitch && !killSwitchWasArmed) {
@@ -1462,7 +1465,7 @@ export class TradingEngine {
             ? Math.max(0, Math.round((signal.expiryTimestamp - nowMs) / 1000))
             : signal.validitySeconds || 180;
           return {
-            ...signal,
+            ...withSignalIdentity(this.activeSymbol, signal),
             strategy: signal.strategy ?? 'SMC POI Retest' as const,
             recommendedLot: autoLot,
             validitySeconds,
@@ -1827,11 +1830,8 @@ export class TradingEngine {
     const unique = new Map<string, PairAnalysis>();
     for (const candidate of candidates) {
       if (!candidate.signal) continue;
-      const { timeframe, direction, sourceCandleOpenTime } = candidate.signal;
-      unique.set(
-        `${candidate.symbol}:${timeframe}:${direction}:${sourceCandleOpenTime}`,
-        candidate
-      );
+      const signal = withSignalIdentity(candidate.symbol, candidate.signal);
+      unique.set(signal.signalId || buildSignalId(candidate.symbol, signal), { ...candidate, signal });
     }
     return Array.from(unique.values());
   }
@@ -1941,7 +1941,7 @@ export class TradingEngine {
           const sourceCandleTime = candidate.signal.sourceCandleOpenTime;
           if (!Number.isFinite(sourceCandleTime)) continue;
           recordSignalValidation({
-            id: `${sym}-${timeframe}-${sourceCandleTime}-${candidate.signal.direction}`,
+            id: candidate.signal.signalId || buildSignalId(sym, candidate.signal),
             createdAt: candidate.signal.generatedAt,
             sourceCandleTime,
             generatedAt: candidate.signal.generatedAt,
@@ -2283,12 +2283,12 @@ export class TradingEngine {
         return 'TRADE_REJECTED: ASIAN_CONSOLIDATION_SUPPRESSED (Low-liquidity Asian consolidation 21:00–05:00 UTC / 00:00–08:00 EAT).';
       }
     }
+    const expectedSignalId = signal ? signal.signalId || buildSignalId(targetSymbol, signal) : null;
     const matchingScannerAnalysis = this.getScannerEntryCandidates().find(
       (analysis) =>
         analysis.symbol === targetSymbol &&
-        analysis.signal?.sourceCandleOpenTime === signal?.sourceCandleOpenTime &&
-        analysis.signal?.timeframe === signal?.timeframe &&
-        analysis.signal?.direction === signal?.direction
+        analysis.signal &&
+        (analysis.signal.signalId || buildSignalId(analysis.symbol, analysis.signal)) === expectedSignalId
     );
     if (!isManual && signal && !matchingScannerAnalysis) {
       return 'TRADE_REJECTED: SCANNER_SIGNAL_UNAVAILABLE';
@@ -2485,6 +2485,12 @@ export class TradingEngine {
     symbol: string = this.activeSymbol
   ): JournalSignalRecord {
     const record = recordJournalSignal({
+      id: signal.signalId || buildSignalId(symbol, signal),
+      strategyVersion: BASELINE_STRATEGY_VERSION,
+      sourceCandleOpenTime: signal.sourceCandleOpenTime,
+      sourceCandleCloseTime: signal.sourceCandleCloseTime,
+      scoringPolicyVersion: signal.scoringPolicyVersion,
+      setupClass: signal.setupClass,
       symbol,
       direction: signal.direction,
       strategy: signal.strategy || 'SMC Liquidity Setup',
@@ -2507,9 +2513,16 @@ export class TradingEngine {
     ticket: number,
     volume: number,
     symbol: string = this.activeSymbol,
-    rationale?: string
+    rationale?: string,
+    positionTicket?: number
   ): JournalSignalRecord {
     const record = recordJournalSignal({
+      id: signal.signalId || buildSignalId(symbol, signal),
+      strategyVersion: BASELINE_STRATEGY_VERSION,
+      sourceCandleOpenTime: signal.sourceCandleOpenTime,
+      sourceCandleCloseTime: signal.sourceCandleCloseTime,
+      scoringPolicyVersion: signal.scoringPolicyVersion,
+      setupClass: signal.setupClass,
       symbol,
       direction: signal.direction,
       strategy: signal.strategy || 'SMC Liquidity Setup',
@@ -2520,6 +2533,7 @@ export class TradingEngine {
       tp: signal.tp,
       status: 'EXECUTED',
       ticket,
+      positionTicket,
       volume,
       rationale: rationale || buildSignalRationale(signal),
     });
@@ -2536,6 +2550,12 @@ export class TradingEngine {
     rationale?: string
   ): JournalSignalRecord {
     const record = recordJournalSignal({
+      id: signal.signalId || buildSignalId(symbol, signal),
+      strategyVersion: BASELINE_STRATEGY_VERSION,
+      sourceCandleOpenTime: signal.sourceCandleOpenTime,
+      sourceCandleCloseTime: signal.sourceCandleCloseTime,
+      scoringPolicyVersion: signal.scoringPolicyVersion,
+      setupClass: signal.setupClass,
       symbol,
       direction: signal.direction,
       strategy: signal.strategy || 'SMC Liquidity Setup',
@@ -3288,7 +3308,8 @@ export class TradingEngine {
       for (const [k, ts] of this.executedSignalKeys.entries()) {
         if (nowMs - ts > 30 * 60_000) this.executedSignalKeys.delete(k);
       }
-      const dedupKey = `${this.activeSymbol}:${sig.strategy || 'SMC POI Retest'}:${sig.timeframe}:${sig.direction}:${sig.sourceCandleOpenTime}`;
+      const signalId = sig.signalId || buildSignalId(readyCandidate?.symbol || this.activeSymbol, sig);
+      const dedupKey = signalId;
       if (this.executedSignalKeys.has(dedupKey)) {
         return;
       }
@@ -3389,7 +3410,7 @@ export class TradingEngine {
             sl: sig.sl,
             tp: orderTakeProfit,
             rationale,
-            clientOrderId: `${executionSymbol}:${sig.strategy}:${sig.timeframe}:${sig.direction}:${sig.sourceCandleOpenTime}`,
+            clientOrderId: signalId,
             poiKey: this.getSignalPoiKey(sig.direction, sig.entry),
             instrumentType: this.instrumentType,
             signalTimeframe: sig.timeframe === 'M1' ? 'M1' : sig.timeframe === 'M15' ? 'M15' : 'M5',
@@ -3419,7 +3440,14 @@ export class TradingEngine {
           if (result.pending) {
             this.recordPendingSignal(executionSignal, result.ticket, volume, this.activeSymbol, rationale);
           } else {
-            this.recordExecutedSignal(executionSignal, result.ticket, volume, this.activeSymbol, rationale);
+            this.recordExecutedSignal(
+              executionSignal,
+              result.ticket,
+              volume,
+              this.activeSymbol,
+              rationale,
+              result.positionTicket
+            );
           }
           if (!result.pending) {
             recordTradeTaken({
@@ -3435,7 +3463,10 @@ export class TradingEngine {
               profit: 0,
               pips: 0,
               reason: 'Manual',
+              signalId,
               strategyRationale: rationale,
+              executionState: 'BROKER_CONFIRMED',
+              protectionState: 'PROTECTED',
               status: 'RUNNING',
             });
           }
@@ -3595,7 +3626,14 @@ export class TradingEngine {
             if (res.pending) {
               this.recordPendingSignal(market.signal, res.ticket, riskVolume, symbolToTrade, rationale);
             } else {
-              this.recordExecutedSignal(market.signal, res.ticket, riskVolume, symbolToTrade, rationale);
+              this.recordExecutedSignal(
+                market.signal,
+                res.ticket,
+                riskVolume,
+                symbolToTrade,
+                rationale,
+                res.positionTicket
+              );
             }
           }
           if (!res.pending) {
@@ -3671,7 +3709,10 @@ export class TradingEngine {
       pips: 0,
       reason: 'Manual',
       comment: `${symbolToTrade}:${comment}`,
+      signalId: market.signal?.signalId,
       strategyRationale: rationale,
+      executionState: 'PAPER',
+      protectionState: 'PROTECTED',
       status: 'RUNNING',
     });
     if (market.signal) {

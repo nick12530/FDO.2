@@ -12,6 +12,7 @@ import {
 import { getDefaultServerUrl, mt5Bridge } from '../engine/mt5Bridge';
 import { tradingEngine } from '../engine/tradingEngine';
 import { readLinkedAccountProfiles } from '../engine/tradeJournal';
+import { RISK_CONFIG } from '../engine/riskConfig';
 import { useClosedTrades, useMarket } from '../hooks/useTradingStore';
 import type { InstrumentType } from '../types/smc';
 
@@ -346,7 +347,7 @@ export const Mt5BridgeModal: React.FC<Mt5BridgeModalProps> = ({ isOpen, onClose 
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
                 {mt5Bridge.getCircuitBreakerEnabled()
-                  ? 'Locks new orders at 3% max daily drawdown'
+                  ? `Locks new orders at ${RISK_CONFIG.maxDailyLossPercent}% max daily drawdown`
                   : 'Bypassed (daily loss guard disabled)'}
               </span>
             </div>

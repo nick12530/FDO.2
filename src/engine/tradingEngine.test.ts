@@ -23,7 +23,7 @@ describe('risk-based position sizing', () => {
       volumeMin: 0.01,
       volumeMax: 100,
       volumeStep: 0.01,
-    });
+    }, false);
 
     expect(size).toBe(0.5);
   });
@@ -38,8 +38,8 @@ describe('risk-based position sizing', () => {
       volumeStep: 0.01,
     };
 
-    expect(calculateRiskBasedVolume(1, 0.5, 100, spec)).toBeNull();
-    expect(calculateRiskBasedVolume(10_000, 0.5, 0, spec)).toBeNull();
+    expect(calculateRiskBasedVolume(1, 0.5, 100, spec, false)).toBeNull();
+    expect(calculateRiskBasedVolume(10_000, 0.5, 0, spec, false)).toBeNull();
   });
 
   it('sizes a buy from the live ask and reports broker-minimum risk against the budget', () => {
@@ -595,7 +595,7 @@ describe('final execution-boundary risk validation', () => {
     }));
     expect(recordTrade).not.toHaveBeenCalled();
     expect(recordPendingSignal).toHaveBeenCalledWith(
-      candidate.signal,
+      expect.objectContaining(candidate.signal),
       124,
       expect.any(Number),
       'XAUUSD',
